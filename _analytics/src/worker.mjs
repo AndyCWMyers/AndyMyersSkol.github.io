@@ -18,9 +18,11 @@ import { recordPdfDiagnostic, validDiagnosticSignal, updatePdfDiagnostic, pdfDia
 import { pdfPageReport } from "./pdf-page-report.mjs";
 import { homepageReport } from "./homepage-report.mjs";
 import { automatedClient } from "./automated-client.mjs";
+import { fetchPagesOrigin } from "./pages-origin.mjs";
 
 // Configuration and bounded, privacy-preserving normalization.
 const HOSTS = new Set(["www.andrewcwmyers.com", "andrewcwmyers.com"]);
+const PUBLIC_SITE = "https://www.andrewcwmyers.com";
 const KINDS = new Set(["page_view", "outbound_click", "pdf_click", "pdf_view"]);
 const encoder = new TextEncoder();
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
@@ -389,7 +391,28 @@ async function report(request, env) {
     queryUsage: queryUsage(measuredQueries) });
 }
 
-// Public requests stay on the GitHub Pages origin; Cloudflare routes intercept them.
+async function fetchPublicContent(request, url, env) {
+  if (env.ORIGIN) return env.ORIGIN.fetch(request);
+  const response = await fetchPagesOrigin(request).catch(error => {
+    console.error("GitHub Pages origin unavailable", error.message);
+    return new Response("Site temporarily unavailable", { status: 502 });
+  });
+  const location = response.headers.get("Location");
+  if (!location || response.status < 300 || response.status >= 400) return response;
+  const target = new URL(location, url);
+  if (target.hostname !== url.hostname) return response;
+  target.protocol = "https:";
+  target.search = url.search;
+  if (target.href === url.href) {
+    await response.body?.cancel();
+    return new Response("Site temporarily unavailable", { status: 502 });
+  }
+  const headers = new Headers(response.headers);
+  headers.set("Location", target.href);
+  return new Response(response.body, { status: response.status, headers });
+}
+
+// Cloudflare serves the public name and fetches the website from GitHub Pages.
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -414,75 +437,87 @@ export default {
     if (url.pathname === "/__analytics/client.js") return new Response(`(${clientSource})(${JSON.stringify(env.GA_MEASUREMENT_ID || "")});`, { headers: {
       "Content-Type": "application/javascript", "Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff" } });
     if (url.pathname.startsWith("/__analytics/")) return json({ error: "Not found" }, 404);
+    if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+    if (url.origin !== PUBLIC_SITE) {
+      const canonical = new URL(PUBLIC_SITE);
+      canonical.pathname = url.pathname;
+      canonical.search = url.search;
+      return Response.redirect(canonical.href, 308);
+    }
     if (url.pathname === "/myers_term_limits.pdf") return new Response(request.method === "HEAD" ? null : "Gone", {
       status: 410, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=300" } });
-    if (["GET", "HEAD"].includes(request.method) && url.pathname === "/myers_congruence.pdf") {
+    if (url.pathname === "/myers_congruence.pdf") {
       url.pathname = "/myers_stateleg_press.pdf";
       return Response.redirect(url.href, 308);
     }
-    // Public GET/HEAD content can bypass a tracking-code exception. Private APIs cannot.
-    if (request.method === "GET" || request.method === "HEAD") ctx.passThroughOnException?.();
-    const pdfPath = /\.pdf$/i.test(url.pathname) && viewerDocuments.some(document => document.name === url.pathname);
-    const referenceDownload = pdfPath && url.searchParams.get("__pdf") === "reference";
-    const pdfReason = !pdfPath ? "" : referenceDownload ? "reference_download" : url.searchParams.has("__pdf") ? "explicit_raw" : metadata(request).bot ? "known_bot"
-      : automatedClient(request.headers.get("User-Agent") || "") ? "automated_client" : pdfNavigationReason(request);
-    if (pdfPath && pdfReason === "viewer") {
-      const visitor = !optedOut(request) ? visitorIdentity(request) : null;
-      const id = visitor ? crypto.randomUUID() : "";
-      const viewer = pdfViewerResponse(url.pathname, env.GA_MEASUREMENT_ID, Boolean(visitor), id);
-      if (visitor) {
-        viewer.headers.append("Set-Cookie", visitor.cookie);
-        background(ctx, recordRoute(request, env, { id, path: url.pathname, reason: pdfReason, status: 200, visitorId: visitor.value }));
-      }
-      return viewer;
-    }
-    const response = env.ORIGIN ? await env.ORIGIN.fetch(request) : await fetch(request);
-    // PDF.js fetches bytes separately; its rendered view creates exactly one event.
-    if (pdfPath && url.searchParams.get("__pdf") === "raw" && (
-      request.headers.get("X-ACW-PDF-Viewer") === "1" ||
-      (request.headers.get("Sec-Fetch-Dest") === "empty" && request.headers.get("Sec-Fetch-Site") === "same-origin")
-    )) return response;
-    if (optedOut(request) || request.method !== "GET") return response;
-    const diagnosticId = pdfPath ? crypto.randomUUID() : undefined;
-    const pdfInfo = pdfPath ? metadata(request) : null;
-    const pdfVisitor = pdfInfo && !pdfInfo.bot ? visitorIdentity(request) : null;
-    // Skip continuation byte ranges and the viewer's internal fetches above.
-    if (pdfPath && (!request.headers.has("Range") || /^bytes=0-\d*$/.test(request.headers.get("Range")))) {
-      background(ctx, recordRoute(request, env, { id: diagnosticId, path: url.pathname, reason: pdfReason,
-        status: response.status, visitorId: pdfVisitor?.value, bot: pdfInfo.bot }));
-    }
-    const type = response.headers.get("Content-Type") || "";
-    if ((type.includes("application/pdf") || (response.status === 304 && /\.pdf$/i.test(url.pathname))) && initialPdfRequest(request, response)) {
-      const info = metadata(request);
-      const visitor = pdfVisitor || (info.bot ? null : visitorIdentity(request));
-      const identity = visitor && env.GA_API_SECRET && env.GA_MEASUREMENT_ID ? pdfIdentity(request) : null;
-      background(ctx, record(request, env, { id: diagnosticId, kind: "pdf_request", path: url.pathname, status: response.status, visitorId: visitor?.value,
-        target: referenceDownload ? "reference_manager" : "" })
-        .then(async counted => {
-          if (!counted) return;
-          if (referenceDownload) await recordReferenceDownload(env.DB, diagnosticId);
-          if (identity) await sendPdfEvent(request, env, identity, info);
-        }));
-      if (visitor) {
-        const tracked = new Response(response.body, response);
-        tracked.headers.append("Set-Cookie", visitor.cookie);
-        if (identity) {
-          tracked.headers.append("Set-Cookie", pdfCookie(identity));
+
+    let response;
+    try {
+      const pdfPath = /\.pdf$/i.test(url.pathname) && viewerDocuments.some(document => document.name === url.pathname);
+      const referenceDownload = pdfPath && url.searchParams.get("__pdf") === "reference";
+      const pdfReason = !pdfPath ? "" : referenceDownload ? "reference_download" : url.searchParams.has("__pdf") ? "explicit_raw" : metadata(request).bot ? "known_bot"
+        : automatedClient(request.headers.get("User-Agent") || "") ? "automated_client" : pdfNavigationReason(request);
+      if (pdfPath && pdfReason === "viewer") {
+        const visitor = !optedOut(request) ? visitorIdentity(request) : null;
+        const id = visitor ? crypto.randomUUID() : "";
+        const viewer = pdfViewerResponse(url.pathname, env.GA_MEASUREMENT_ID, Boolean(visitor), id);
+        if (visitor) {
+          viewer.headers.append("Set-Cookie", visitor.cookie);
+          background(ctx, recordRoute(request, env, { id, path: url.pathname, reason: pdfReason, status: 200, visitorId: visitor.value }));
         }
-        // Revalidation makes later opens observable without altering PDF bytes or URLs.
-        tracked.headers.set("Cache-Control", "private, no-cache");
-        return tracked;
+        return viewer;
       }
-    }
-    if (type.includes("text/html") && response.status === 200) {
-      background(ctx, record(request, env, { kind: "page_request", path: url.pathname }));
-      if (!metadata(request).bot) {
-        const tracked = new Response(response.body, response);
-        tracked.headers.append("Set-Cookie", visitorIdentity(request).cookie);
-        tracked.headers.set("Cache-Control", "private, no-cache");
-        return tracked;
+      response = await fetchPublicContent(request, url, env);
+      // PDF.js fetches bytes separately; its rendered view creates exactly one event.
+      if (pdfPath && url.searchParams.get("__pdf") === "raw" && (
+        request.headers.get("X-ACW-PDF-Viewer") === "1" ||
+        (request.headers.get("Sec-Fetch-Dest") === "empty" && request.headers.get("Sec-Fetch-Site") === "same-origin")
+      )) return response;
+      if (optedOut(request) || request.method !== "GET") return response;
+      const diagnosticId = pdfPath ? crypto.randomUUID() : undefined;
+      const pdfInfo = pdfPath ? metadata(request) : null;
+      const pdfVisitor = pdfInfo && !pdfInfo.bot ? visitorIdentity(request) : null;
+      // Skip continuation byte ranges and the viewer's internal fetches above.
+      if (pdfPath && (!request.headers.has("Range") || /^bytes=0-\d*$/.test(request.headers.get("Range")))) {
+        background(ctx, recordRoute(request, env, { id: diagnosticId, path: url.pathname, reason: pdfReason,
+          status: response.status, visitorId: pdfVisitor?.value, bot: pdfInfo.bot }));
       }
+      const type = response.headers.get("Content-Type") || "";
+      if ((type.includes("application/pdf") || (response.status === 304 && /\.pdf$/i.test(url.pathname))) && initialPdfRequest(request, response)) {
+        const info = metadata(request);
+        const visitor = pdfVisitor || (info.bot ? null : visitorIdentity(request));
+        const identity = visitor && env.GA_API_SECRET && env.GA_MEASUREMENT_ID ? pdfIdentity(request) : null;
+        background(ctx, record(request, env, { id: diagnosticId, kind: "pdf_request", path: url.pathname, status: response.status, visitorId: visitor?.value,
+          target: referenceDownload ? "reference_manager" : "" })
+          .then(async counted => {
+            if (!counted) return;
+            if (referenceDownload) await recordReferenceDownload(env.DB, diagnosticId);
+            if (identity) await sendPdfEvent(request, env, identity, info);
+          }));
+        if (visitor) {
+          const tracked = new Response(response.body, response);
+          tracked.headers.append("Set-Cookie", visitor.cookie);
+          if (identity) {
+            tracked.headers.append("Set-Cookie", pdfCookie(identity));
+          }
+          // Revalidation makes later opens observable without altering PDF bytes or URLs.
+          tracked.headers.set("Cache-Control", "private, no-cache");
+          return tracked;
+        }
+      }
+      if (type.includes("text/html") && response.status === 200) {
+        background(ctx, record(request, env, { kind: "page_request", path: url.pathname }));
+        if (!metadata(request).bot) {
+          const tracked = new Response(response.body, response);
+          tracked.headers.append("Set-Cookie", visitorIdentity(request).cookie);
+          tracked.headers.set("Cache-Control", "private, no-cache");
+          return tracked;
+        }
+      }
+      return response;
+    } catch (error) {
+      console.error("Public content handling failed", error.message);
+      return response || fetchPublicContent(request, url, env);
     }
-    return response;
   },
 };

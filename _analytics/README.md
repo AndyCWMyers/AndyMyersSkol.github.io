@@ -8,6 +8,11 @@ and PDF updates still publish through GitHub Pages. PDF URLs and bytes stay the
 same; supported browser navigation now opens the bundled PDF.js viewer. The
 homepage design is unchanged. The `_analytics` directory is not published by Jekyll.
 
+Public file requests use a verified TLS connection to `andycwmyers.github.io`.
+The HTTP `Host` remains `www.andrewcwmyers.com` so GitHub Pages serves the
+existing site. GitHub renews the `github.io` certificate independently of the
+proxied custom domain. Keep the Pages custom domain and the two Worker routes.
+
 `/myers_congruence.pdf` redirects to `/myers_stateleg_press.pdf`. Reports group
 both versions before counting distinct visitors and include both in page filters,
 reading totals, and breakdowns. Raw events and sessions retain their original paths.
@@ -714,13 +719,12 @@ Sources: [Workers limits](https://developers.cloudflare.com/workers/platform/lim
 [D1 limits](https://developers.cloudflare.com/d1/platform/limits/),
 [D1 metrics](https://developers.cloudflare.com/d1/observability/metrics-analytics/).
 
-Free Workers: 100,000 invocations/day; D1 free quotas also apply. An in-code
-analytics failure does not block content; public GET/HEAD requests also use
-Cloudflare's exception pass-through to GitHub Pages. This does not protect against
-every resource failure: exhaustion of the Worker account
-quota can prevent the Worker from running. Remove the two Worker routes to
-bypass analytics and continue serving GitHub Pages through Cloudflare. Switching
-the records to DNS-only also bypasses Cloudflare after DNS caches expire.
+Free Workers: 100,000 invocations/day; D1 free quotas also apply. The Worker
+can serve the GitHub Pages response when request tracking throws. The public
+site depends on its Worker routes for the verified connection to GitHub Pages.
+For a 502, check that GitHub Pages still serves the configured HTTP hostname
+over verified TLS to `andycwmyers.github.io`. For a 1027, check the Workers
+account's daily request quota.
 
 No automatic retention deletion is enabled yet. At this site's current traffic,
 review database size before adding retention or archives. Do not claim indefinite

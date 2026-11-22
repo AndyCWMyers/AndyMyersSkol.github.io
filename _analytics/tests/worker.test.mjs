@@ -126,20 +126,16 @@ test("OS families come from user agents and bot scores are no longer saved", asy
   assert.deepEqual(rows.map(row => row.bot_score), Array(7).fill(null));
 });
 
-test("production fetch keeps its native receiver and enables fallback only for public content", async () => {
-  const originalFetch = globalThis.fetch;
-  let fallback = 0;
-  const ctx = { ...context(), passThroughOnException: () => fallback++ };
-  globalThis.fetch = async function () {
-    assert.ok(this === undefined || this === globalThis, "Cloudflare fetch rejects an arbitrary receiver");
-    return new Response("public content");
-  };
-  try {
-    assert.equal(await (await worker.fetch(request("/"), {}, ctx)).text(), "public content");
-    assert.equal(fallback, 1);
-    assert.equal((await worker.fetch(request("/__analytics/report"), {}, ctx)).status, 401);
-    assert.equal(fallback, 1);
-  } finally { globalThis.fetch = originalFetch; }
+test("public redirects preserve the URL and private reports stay on the Worker", async () => {
+  const env = { ORIGIN: { fetch() { assert.fail("redirects and private endpoints must not call GitHub Pages"); } } };
+  const apex = await worker.fetch(new Request("https://andrewcwmyers.com/images?a=1"), env, context());
+  assert.equal(apex.status, 308);
+  assert.equal(apex.headers.get("Location"), `${ORIGIN}/images?a=1`);
+  const insecure = await worker.fetch(new Request("http://www.andrewcwmyers.com/"), env, context());
+  assert.equal(insecure.headers.get("Location"), `${ORIGIN}/`);
+  for (const host of [ORIGIN, "https://andrewcwmyers.com"]) {
+    assert.equal((await worker.fetch(new Request(`${host}/__analytics/report`), env, context())).status, 401);
+  }
 });
 
 test("privacy normalization discards credentials, fragments and query strings", () => {

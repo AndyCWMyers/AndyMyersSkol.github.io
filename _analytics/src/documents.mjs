@@ -2,7 +2,7 @@
 const papers = [
   { name: "/", title: "Homepage" },
   { name: "/andrew_c_w_myers_CV.pdf", title: "CV" },
-  { name: "/myers_silfa_fouirnaies_hall_fin_inc_adv.pdf", title: "Do Incumbents Still Enjoy a Financial Advantage? How Individuals Ceased to Advantage Incumbents While Corporate America Continues to Favor Them" },
+  { name: "/myers_silfa_fouirnaies_hall_fin_inc_adv.pdf", title: "Do Incumbents Still Enjoy a Financial Advantage?" },
   { name: "/myers_extremist_nominee_fundraising.pdf", title: "Do Donors Punish Extremist Primary Nominees? Evidence from Congress and American State Legislatures" },
   { name: "/myers_stateleg_press.pdf", title: "Press Coverage and Accountability in State Legislatures" },
   { name: "/handan-nader_myers_hall_polarization.pdf", title: "Polarization and State Legislative Elections" },
